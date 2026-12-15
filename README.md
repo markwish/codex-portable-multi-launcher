@@ -1,6 +1,6 @@
 # Codex Desktop Portable
 
-Windows 便携启动脚本：共用一份 Codex 应用，为不同 profile 分别保存配置、API key 和桌面数据，并在启动时检查应用更新。
+Codex Windows 便携版启动器：支持多开、使用多个 API key，每份配置和数据独立保存，启动时自动检查更新。
 
 ## Quick start
 
@@ -17,6 +17,8 @@ Windows 便携启动脚本：共用一份 Codex 应用，为不同 profile 分�
 
 例如，名称填写 `default`，数据就保存在根目录的 `profile-default` 中。没有 `app` 时，也可以通过 `Start.cmd` 接受下载安装。
 
+也可以直接复制已有的 profile 目录来新建，无需通过程序的“新增 profile”。例如，将 `profile-default` 完整复制为同一根目录下的 `profile-other`，启动器会自动识别。复制会保留原 profile 的配置、API key 和桌面数据；需要不同 API 地址或 key 时，修改新目录中 `codex-home/config.toml` 和 `codex-home/auth.json` 即可。
+
 ```mermaid
 flowchart LR
     A[双击 Start.cmd] --> B[检查应用更新]
@@ -29,7 +31,7 @@ flowchart LR
 
 ### 为 profile 创建专属启动脚本
 
-先通过 `Start.cmd` 创建 `default` profile，再把 `Start.cmd` 复制为 **`Start-名称.cmd`**，将“名称”换成已创建的 profile 后缀。例如，`Start-default.cmd` 会直接启动 `profile-default`，跳过 profile 选择。其他 profile 同样按此命名。
+已有 `default` profile 后，把 `Start.cmd` 复制为 **`Start-名称.cmd`**，将“名称”换成已创建的 profile 后缀。例如，`Start-default.cmd` 会直接启动 `profile-default`，跳过 profile 选择。其他 profile 同样按此命名。
 
 也可以显式传入参数；参数优先于文件名。指定 profile 后仍会先检查更新。
 
@@ -41,7 +43,35 @@ flowchart LR
 
 ## How it works
 
-`Start.cmd` 负责调用 `Start.ps1`，并在脚本报错时保留窗口。`Start.ps1` 负责 profile 选择、配置和启动；通过加载 `Update.ps1` 完成更新检查与安装。`Stop.cmd` 调用 `Stop.ps1`，只操作当前便携目录 `app` 文件夹中的进程。`Update.ps1` 是启动器加载的函数文件，无需单独运行。
+基于官方 MSIX 安装包，共用一份应用，通过独立的 `CODEX_HOME` 和桌面数据目录隔离各个 profile。直接读取 `app.asar` 版本并对比官方更新信息，下载、解包和替换均在便携目录内完成，提供进度条并保留一份旧版备份。
+
+### profile 与目录结构
+
+所有 profile 直接放在根目录；每个 profile 都有独立的 `codex-home` 和 `desktop-data`，共用 `app`。
+
+```text
+codex-portable-multi-launcher/
+├── Start.cmd
+├── Start-名称.cmd                   # 复制 Start.cmd；名称为 profile 后缀，检查更新后跳过选择直接启动
+│                                    # 例如 Start-default.cmd 对应 profile-default，启动时跳过 profile 选择，仍会先检查更新。
+├── Start.ps1                        # profile 与启动逻辑
+├── Update.ps1                       # 更新检查、下载、解包与替换
+├── Stop.cmd                         # 停止当前便携目录中的 Codex
+├── Stop.ps1                         # 按 app 可执行文件路径筛选并退出进程
+├── app.log                          # 追加记录启动和更新日志
+├── app/                             # 当前应用
+│   └── ChatGPT.exe                  # 桌面应用入口
+├── app.backup-26.1209.22210.0/      # 上一次应用备份（更新后生成）
+├── profile-default/
+│   ├── codex-home/                  # 模型与 API provider 配置、auth.json
+│   └── desktop-data/                # 桌面应用数据
+├── profile-other/                   # 其他 profile 同样直接放在根目录
+│   ├── codex-home/
+│   └── desktop-data/
+└── .update-随机标识/                 # 更新期间临时存在
+```
+
+启动时将 `CODEX_HOME` 指向所选 profile 的 `codex-home`，将桌面数据目录指向该 profile 的 `desktop-data`，并指定便携目录内的 `codex.exe`。
 
 ### 更新流程
 
@@ -63,38 +93,6 @@ flowchart TD
     I --> P
     P --> J[加载独立配置和数据 / 启动 Codex]
 ```
-
-确认更新后，启动器请求关闭**从当前便携目录启动的 Codex**，等待最多 45 秒；超时则中止更新，提示手动关闭后重试。选择不更新会继续使用已安装的应用。检查更新失败时，已有应用可选择继续启动。
-
-下载进度优先使用服务器返回的 `Content-Length`；没有总大小时，按 **737.86 MB** 估算。下载实际完成前最多显示 **99%**，完成后显示 **100%**。100% 表示下载完成，之后仍需校验、解包、替换和清理，控制台会持续输出对应阶段及耗时。
-
-MSIX 和解包产物都位于便携根目录的 `.update-随机标识` 下。新旧 `app` 在同一卷内移动，无需从系统临时目录跨盘复制。更新成功后只保留一份 `app.backup-版本号`，例如 `app.backup-26.1209.22210.0`。替换失败时尝试恢复原 `app`；恢复异常时保留现场并输出路径。
-
-### profile 与目录结构
-
-所有 profile 直接放在根目录；每个 profile 都有独立的 `codex-home` 和 `desktop-data`，共用 `app`。
-
-```text
-codex-desktop-portable/
-├── Start.cmd
-├── Start-名称.cmd                   # 专属启动脚本，按需从 Start.cmd 复制
-├── Start.ps1                        # profile 与启动逻辑
-├── Update.ps1                       # 更新检查、下载、解包与替换
-├── Stop.cmd                         # 停止当前便携目录中的 Codex
-├── Stop.ps1                         # 按 app 可执行文件路径筛选并退出进程
-├── app.log                          # 追加记录启动和更新日志
-├── app/                             # 当前应用
-├── app.backup-26.1209.22210.0/      # 上一次应用备份（更新后生成）
-├── profile-default/
-│   ├── codex-home/                  # 模型与 API provider 配置、auth.json
-│   └── desktop-data/                # 桌面应用数据
-├── profile-other/                   # 其他 profile 同样直接放在根目录
-│   ├── codex-home/
-│   └── desktop-data/
-└── .update-随机标识/                 # 更新期间临时存在
-```
-
-启动时将 `CODEX_HOME` 指向所选 profile 的 `codex-home`，将桌面数据目录指向该 profile 的 `desktop-data`，并指定便携目录内的 `codex.exe`。
 
 ## 默认配置
 
