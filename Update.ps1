@@ -120,7 +120,14 @@ function Compare-AppVersion([string]$Left, [string]$Right) {
 function Get-RemoteLatestAppVersion {
     Write-Log "Requesting the official version manifest: $versionManifestUrl"
     $headers = @{ 'Cache-Control' = 'no-cache'; Pragma = 'no-cache' }
-    $response = Invoke-WebRequest -Uri $versionManifestUrl -Headers $headers -UseBasicParsing -TimeoutSec 30
+    try {
+        $response = Invoke-WebRequest -Uri $versionManifestUrl -Headers $headers -UseBasicParsing -TimeoutSec 5
+    } catch {
+        if ($_.Exception -is [Net.WebException] -and $_.Exception.Status -eq [Net.WebExceptionStatus]::Timeout) {
+            throw [TimeoutException]::new('检查更新超时', $_.Exception)
+        }
+        throw
+    }
     $manifest = ConvertFrom-Json -InputObject $response.Content
     $version = [string]$manifest.releaseVersion
     if ($version -notmatch '^\d+(\.\d+){1,3}$') {
@@ -148,6 +155,46 @@ function Get-UpdateStatus {
         latestVersion = $latestVersion
         updateAvailable = [bool]$updateAvailable
     }
+}
+
+function Get-MatchingStoreAppDirectory([string]$ExpectedVersion) {
+    try {
+        $packages = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop)
+    } catch {
+        Write-Log "Could not inspect the installed Store package; the normal download path will be used. $($_.Exception.Message)"
+        return $null
+    }
+
+    foreach ($package in $packages) {
+        if ($package.Name -ne 'OpenAI.Codex' -or -not $package.InstallLocation) { continue }
+        $storeAppDirectory = Join-Path $package.InstallLocation 'app'
+        $storeAsarPath = Join-Path $storeAppDirectory 'resources\app.asar'
+        if (-not (Test-Path -LiteralPath $storeAsarPath -PathType Leaf)) {
+            Write-Log "A registered Store package has no readable app version manifest: $storeAsarPath"
+            continue
+        }
+        try {
+            $storeVersion = Read-AppVersionFromAsar -Path $storeAsarPath
+        } catch {
+            Write-Log "Could not read an installed Store package version: $($_.Exception.Message)"
+            continue
+        }
+        Write-Log "Installed Store app version: $storeVersion"
+        if ((Compare-AppVersion $storeVersion $ExpectedVersion) -eq 0) {
+            foreach ($required in (Join-Path $storeAppDirectory 'ChatGPT.exe'),
+                (Join-Path $storeAppDirectory 'resources\codex.exe')) {
+                if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+                    Write-Log "The matching Store app is missing a required file: $required"
+                    continue
+                }
+            }
+            if ((Test-Path -LiteralPath (Join-Path $storeAppDirectory 'ChatGPT.exe') -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $storeAppDirectory 'resources\codex.exe') -PathType Leaf)) {
+                return $storeAppDirectory
+            }
+        }
+    }
+    return $null
 }
 
 function Get-RunningAppProcesses {
@@ -319,7 +366,7 @@ function Download-UpdatePackage([string]$Uri, [string]$Destination, [string]$Pro
     }
 }
 
-function Update-App([string]$ExpectedVersion) {
+function Update-App([string]$ExpectedVersion, [string]$StoreAppDirectory) {
     Write-Log "Update requested for version $ExpectedVersion."
     $mutexHash = [Security.Cryptography.SHA256]::Create()
     try {
@@ -354,28 +401,60 @@ function Update-App([string]$ExpectedVersion) {
         Write-Log "Creating update workspace on the app drive: $updateDirectory"
         Assert-UpdatePath $updateDirectory
         New-Item -ItemType Directory -Path $updateDirectory -Force | Out-Null
-        $msixPath = Join-Path $updateDirectory 'ChatGPT-x64.msix'
-        Download-UpdatePackage -Uri 'https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix' `
-            -Destination $msixPath -ProgressTitle 'Codex Portable 更新'
-
-        $tarPath = Join-Path $env:SystemRoot 'System32\tar.exe'
-        if (-not (Test-Path -LiteralPath $tarPath -PathType Leaf)) { throw 'Windows tar.exe was not found.' }
         Write-Log 'Preparing the package extraction directory.'
         $packageDirectory = Join-Path $updateDirectory 'package'
         New-Item -ItemType Directory -Path $packageDirectory -Force | Out-Null
 
-        Write-Log 'Reading the app version from the downloaded package.'
-        $versionReadTimer = [Diagnostics.Stopwatch]::StartNew()
-        & $tarPath -xf $msixPath -C $packageDirectory 'app/resources/app.asar'
-        if ($LASTEXITCODE -ne 0) { throw "Could not read app.asar from the MSIX (tar exit $LASTEXITCODE)." }
-        $downloadedAsar = Join-Path $packageDirectory 'app\resources\app.asar'
-        $downloadedVersion = Read-AppVersionFromAsar -Path $downloadedAsar
-        $versionReadTimer.Stop()
-        Write-Log "Package version inspection completed in $($versionReadTimer.Elapsed)."
-        Write-Log "Downloaded package app version: $downloadedVersion"
+        $stagedApp = Join-Path $packageDirectory 'app'
+        if ($StoreAppDirectory) {
+            $StoreAppDirectory = [IO.Path]::GetFullPath($StoreAppDirectory)
+            $storeAsarPath = Join-Path $StoreAppDirectory 'resources\app.asar'
+            if (-not (Test-Path -LiteralPath $storeAsarPath -PathType Leaf)) {
+                throw 'The matching Store app is no longer available. Run the update check again.'
+            }
+            Write-Log "Reading the version of the local Store app: $storeAsarPath"
+            $downloadedVersion = Read-AppVersionFromAsar -Path $storeAsarPath
+            if ((Compare-AppVersion $downloadedVersion $ExpectedVersion) -ne 0) {
+                throw "The local Store app changed during update startup (found $downloadedVersion, expected $ExpectedVersion). Run the update check again."
+            }
+            foreach ($required in (Join-Path $StoreAppDirectory 'ChatGPT.exe'),
+                (Join-Path $StoreAppDirectory 'resources\codex.exe')) {
+                if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+                    throw "The local Store app is missing a required file: $required"
+                }
+            }
+            Write-Log "Copying the matching Store app locally from $StoreAppDirectory to $stagedApp. No package download is needed."
+            $copyTimer = [Diagnostics.Stopwatch]::StartNew()
+            Copy-Item -LiteralPath $StoreAppDirectory -Destination $stagedApp -Recurse -Force -ErrorAction Stop
+            $copyTimer.Stop()
+            Write-Log "Local Store app copy completed in $($copyTimer.Elapsed)."
+        } else {
+            $msixPath = Join-Path $updateDirectory 'ChatGPT-x64.msix'
+            Download-UpdatePackage -Uri 'https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix' `
+                -Destination $msixPath -ProgressTitle 'Codex Portable 更新'
+
+            $tarPath = Join-Path $env:SystemRoot 'System32\tar.exe'
+            if (-not (Test-Path -LiteralPath $tarPath -PathType Leaf)) { throw 'Windows tar.exe was not found.' }
+            Write-Log 'Reading the app version from the downloaded package.'
+            $versionReadTimer = [Diagnostics.Stopwatch]::StartNew()
+            & $tarPath -xf $msixPath -C $packageDirectory 'app/resources/app.asar'
+            if ($LASTEXITCODE -ne 0) { throw "Could not read app.asar from the MSIX (tar exit $LASTEXITCODE)." }
+            $downloadedAsar = Join-Path $packageDirectory 'app\resources\app.asar'
+            $downloadedVersion = Read-AppVersionFromAsar -Path $downloadedAsar
+            $versionReadTimer.Stop()
+            Write-Log "Package version inspection completed in $($versionReadTimer.Elapsed)."
+            Write-Log "Downloaded package app version: $downloadedVersion"
+
+            Write-Log 'Extracting the app folder into the same-drive update workspace.'
+            $extractTimer = [Diagnostics.Stopwatch]::StartNew()
+            & $tarPath -xf $msixPath -C $packageDirectory app
+            if ($LASTEXITCODE -ne 0) { throw "Could not extract the app folder (tar exit $LASTEXITCODE)." }
+            $extractTimer.Stop()
+            Write-Log "App extraction completed in $($extractTimer.Elapsed)."
+        }
 
         if ((Compare-AppVersion $downloadedVersion $ExpectedVersion) -ne 0) {
-            throw "The update manifest reports version $ExpectedVersion, but the downloaded MSIX contains app version $downloadedVersion. No files were changed."
+            throw "The update manifest reports version $ExpectedVersion, but the selected app source contains app version $downloadedVersion. No files were changed."
         }
         if ($currentVersion -and (Compare-AppVersion $downloadedVersion $currentVersion) -le 0) {
             if ((Compare-AppVersion $downloadedVersion $currentVersion) -lt 0) {
@@ -385,13 +464,6 @@ function Update-App([string]$ExpectedVersion) {
             return
         }
 
-        Write-Log 'Extracting the app folder into the same-drive update workspace.'
-        $extractTimer = [Diagnostics.Stopwatch]::StartNew()
-        & $tarPath -xf $msixPath -C $packageDirectory app
-        if ($LASTEXITCODE -ne 0) { throw "Could not extract the app folder (tar exit $LASTEXITCODE)." }
-        $extractTimer.Stop()
-        Write-Log "App extraction completed in $($extractTimer.Elapsed)."
-        $stagedApp = Join-Path $packageDirectory 'app'
         foreach ($required in (Join-Path $stagedApp 'ChatGPT.exe'), (Join-Path $stagedApp 'resources\codex.exe')) {
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
                 throw "The downloaded MSIX is missing required app file: $required"

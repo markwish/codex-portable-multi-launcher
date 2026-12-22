@@ -28,6 +28,9 @@ $dialogTitle = 'Codex Portable'
 $providerPattern = '(?m)^[ \t]*\[model_providers\.portable_gateway\][ \t]*(?:#[^\r\n]*)?\r?\n(?<body>(?:(?!^[ \t]*\[)[\s\S])*)'
 $urlPattern = '(?m)^(?<indent>[ \t]*)base_url[ \t]*=[ \t]*(?:"(?<basic>(?:\\.|[^"\\\r\n])*)"|''(?<literal>[^''\r\n]*)'')(?<suffix>[ \t]*(?:#[^\r\n]*)?)(?=\r?$)'
 $logPath = Join-Path $PSScriptRoot 'app.log'
+$ignoredVersionPath = Join-Path $PSScriptRoot 'ignored-version.txt'
+$profileLaunchMutex = $null
+$profileLaunchMutexOwned = $false
 
 function Write-Log([string]$Message) {
     $line = "[$([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss'))] $Message"
@@ -40,6 +43,7 @@ function Write-Log([string]$Message) {
 }
 
 . (Join-Path $PSScriptRoot 'Update.ps1')
+. (Join-Path $PSScriptRoot 'Processes.ps1')
 
 function Get-GatewayUrl([string]$Value) {
     $uri = $null
@@ -63,6 +67,71 @@ function Set-ActiveProfile([string]$Name) {
     $script:profileConfig = Join-Path $script:profileHome 'config.toml'
     $script:authFile = Join-Path $script:profileHome 'auth.json'
     $script:desktopData = Join-Path $profileDirectory 'desktop-data'
+}
+
+function Test-ActiveProfileAvailable([string]$Name) {
+    $running = @(Get-PortableProcesses -ProfileName $Name)
+    if ($running.Count -eq 0) { return $true }
+    $processIds = ($running | ForEach-Object { $_.ProcessId }) -join ', '
+    Add-Type -AssemblyName System.Windows.Forms
+    Write-Log "$Name is already running (PIDs: $processIds); asking the existing single instance to show its window."
+
+    $activationProcess = $null
+    $activationAccepted = $false
+    $activationFailure = $null
+    try {
+        $info = New-IsolatedProcessInfo $appExe
+        $info.Arguments = '--user-data-dir="' + $desktopData + '"'
+        $info.EnvironmentVariables['CODEX_ELECTRON_USER_DATA_PATH'] = $desktopData
+        $info.EnvironmentVariables['CODEX_CLI_PATH'] = $coreExe
+        $activationProcess = [System.Diagnostics.Process]::Start($info)
+        if ($null -eq $activationProcess) { throw 'The app did not accept the window activation request.' }
+        Write-Log "Sent a second-instance activation request for $Name (PID $($activationProcess.Id))."
+
+        if ($activationProcess.WaitForExit(10000)) {
+            if ($activationProcess.ExitCode -ne 0) {
+                $activationFailure = "唤回请求进程退出代码：$($activationProcess.ExitCode)"
+                Write-Log "The activation request process exited with code $($activationProcess.ExitCode)."
+            } else {
+                $activationAccepted = $true
+                Write-Log "The activation request was accepted by the existing $Name instance."
+            }
+        } else {
+            $activationFailure = '唤回请求进程等待超过 10 秒，进程仍在运行'
+            Write-Log "The activation request process is still running after 10 seconds; leaving it untouched."
+        }
+    } catch {
+        $activationFailure = $_.Exception.Message
+        Write-Log "Could not send the window activation request for ${Name}: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $activationProcess) { $activationProcess.Dispose() }
+    }
+
+    if (-not $activationAccepted) {
+        $failureText = if ($activationFailure) { "错误：$activationFailure" } else { '未能确认唤回请求已被现有实例接收。' }
+        $message = "$Name 已在后台运行，但唤回窗口失败。" + [Environment]::NewLine +
+            $failureText + [Environment]::NewLine +
+            '请用 Stop.cmd 停止该 profile 的后台进程，再重新启动。'
+        $null = [Windows.Forms.MessageBox]::Show($message, $dialogTitle, 'OK', 'Warning')
+    }
+    return $false
+}
+
+function Enter-ProfileLaunch([string]$Name) {
+    $script:profileLaunchMutex = New-ProfileLaunchMutex $Name
+    try {
+        $script:profileLaunchMutexOwned = $script:profileLaunchMutex.WaitOne(0)
+    } catch [Threading.AbandonedMutexException] {
+        $script:profileLaunchMutexOwned = $true
+    }
+    if (-not $script:profileLaunchMutexOwned) {
+        Write-Log "$Name 正在由另一个启动器启动，本次重复启动已取消。"
+        Add-Type -AssemblyName System.Windows.Forms
+        $message = "$Name 正在由另一个启动器启动，请勿重复启动。"
+        $null = [Windows.Forms.MessageBox]::Show($message, $dialogTitle, 'OK', 'Information')
+        return $false
+    }
+    return (Test-ActiveProfileAvailable $Name)
 }
 
 function Get-ProfileNames {
@@ -102,6 +171,13 @@ function Set-ProfileProviderName {
     }
     Ensure-ProfileConfig
     $config = [IO.File]::ReadAllText($profileConfig)
+    # Imported profiles keep their provider ID so their existing history stays visible.
+    $rootConfig = ($config -split '(?m)^[ \t]*\[', 2)[0]
+    $activeProvider = [regex]::Match($rootConfig, '(?m)^[ \t]*model_provider[ \t]*=[ \t]*["''](?<id>[A-Za-z0-9_-]+)["'']')
+    if ($activeProvider.Success) {
+        $script:providerName = $activeProvider.Groups['id'].Value
+        $script:providerPattern = '(?m)^[ \t]*\[model_providers\.' + [regex]::Escape($providerName) + '\][ \t]*(?:#[^\r\n]*)?\r?\n(?<body>(?:(?!^[ \t]*\[)[\s\S])*)'
+    }
     $provider = [regex]::Match($config, $providerPattern)
     if (-not $provider.Success) { throw "The $providerName provider is missing from config.toml." }
 
@@ -208,7 +284,6 @@ function Show-ProfileChooser([string[]]$Names) {
     $form = New-Object Windows.Forms.Form
     $form.Text = $dialogTitle
     $form.StartPosition = 'CenterScreen'
-    $form.ClientSize = [Drawing.Size]::new(470, 300)
     $form.FormBorderStyle = 'FixedDialog'
     $form.MinimizeBox = $false
     $form.MaximizeBox = $false
@@ -216,24 +291,54 @@ function Show-ProfileChooser([string[]]$Names) {
 
     $label = New-Object Windows.Forms.Label
     $label.Text = '选择要启动的 profile，或新增一个 profile'
-    $label.SetBounds(18, 15, 434, 24)
+    $label.SetBounds(18, 15, 344, 24)
+    $listHeight = [Math]::Min(264, [Math]::Max(98, ($Names.Count * 44) + 10))
     $list = New-Object Windows.Forms.ListBox
-    $list.SetBounds(18, 44, 434, 184)
+    $list.SetBounds(18, 44, 344, $listHeight)
+    $list.IntegralHeight = $false
+    $list.DrawMode = [Windows.Forms.DrawMode]::OwnerDrawFixed
+    $list.ItemHeight = 44
+    $list.Font = New-Object Drawing.Font($form.Font.FontFamily, 11)
     $list.HorizontalScrollbar = $true
     foreach ($name in $Names) { [void]$list.Items.Add($name) }
     if ($list.Items.Count -gt 0) { $list.SelectedIndex = 0 }
+    $list.Add_DrawItem({
+        if ($_.Index -lt 0) { return }
+        $bounds = $_.Bounds
+        $bounds.Y += 3
+        $bounds.Height -= 6
+        $selected = ($_.State -band [Windows.Forms.DrawItemState]::Selected) -ne 0
+        $background = if ($selected) { [Drawing.SystemColors]::Highlight } else { $list.BackColor }
+        $foreground = if ($selected) { [Drawing.SystemColors]::HighlightText } else { $list.ForeColor }
+        $brush = New-Object Drawing.SolidBrush($background)
+        try { $_.Graphics.FillRectangle($brush, $bounds) } finally { $brush.Dispose() }
+        $textBounds = [Drawing.Rectangle]::new($bounds.X + 9, $bounds.Y, $bounds.Width - 14, $bounds.Height)
+        [Windows.Forms.TextRenderer]::DrawText(
+            $_.Graphics,
+            [string]$list.Items[$_.Index],
+            $list.Font,
+            $textBounds,
+            $foreground,
+            [Windows.Forms.TextFormatFlags]::Left -bor [Windows.Forms.TextFormatFlags]::VerticalCenter -bor [Windows.Forms.TextFormatFlags]::EndEllipsis
+        )
+        $_.DrawFocusRectangle()
+    })
+    $statusTop = 44 + $listHeight + 7
     $status = New-Object Windows.Forms.Label
     $status.ForeColor = [Drawing.Color]::Firebrick
-    $status.SetBounds(18, 234, 434, 20)
+    $status.SetBounds(18, $statusTop, 344, 20)
+    $buttonTop = $statusTop + 24
+    $form.ClientSize = [Drawing.Size]::new(380, $buttonTop + 39)
     $use = New-Object Windows.Forms.Button
     $use.Text = '使用所选'
-    $use.SetBounds(160, 262, 90, 27)
+    $buttonLeft = [int](($form.ClientSize.Width - 304) / 2)
+    $use.SetBounds($buttonLeft, $buttonTop, 90, 27)
     $new = New-Object Windows.Forms.Button
     $new.Text = '新增 profile'
-    $new.SetBounds(255, 262, 100, 27)
+    $new.SetBounds(($buttonLeft + 102), $buttonTop, 100, 27)
     $cancel = New-Object Windows.Forms.Button
     $cancel.Text = '取消'
-    $cancel.SetBounds(360, 262, 90, 27)
+    $cancel.SetBounds(($buttonLeft + 214), $buttonTop, 90, 27)
     $use.Add_Click({
         if ($list.SelectedIndex -lt 0) {
             $status.Text = '请先选择一个 profile，或新增 profile。'
@@ -254,7 +359,9 @@ function Show-ProfileChooser([string[]]$Names) {
     })
     $cancel.Add_Click({ $form.DialogResult = [Windows.Forms.DialogResult]::Cancel })
     $form.Controls.AddRange(@($label, $list, $status, $use, $new, $cancel))
+    $form.AcceptButton = $use
     $form.CancelButton = $cancel
+    $form.ActiveControl = $list
     try {
         if ($form.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) { return $form.Tag }
     } finally {
@@ -393,6 +500,48 @@ function Show-GatewayDialog([string]$CurrentUrl, [bool]$HasKey) {
     }
 }
 
+function Show-UpdateDialog([string]$Message) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $form = New-Object Windows.Forms.Form
+    $form.Text = $dialogTitle
+    $form.StartPosition = 'CenterScreen'
+    $form.ClientSize = [Drawing.Size]::new(500, 200)
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.ControlBox = $false
+    $form.MinimizeBox = $false
+    $form.MaximizeBox = $false
+    $form.AutoScaleMode = 'Font'
+
+    $label = New-Object Windows.Forms.Label
+    $label.Text = $Message
+    $label.SetBounds(18, 16, 464, 132)
+    $label.AutoSize = $false
+    $label.AutoEllipsis = $false
+    $update = New-Object Windows.Forms.Button
+    $update.Text = '现在更新'
+    $update.SetBounds(124, 158, 112, 30)
+    $ignore = New-Object Windows.Forms.Button
+    $ignore.Text = '忽略这个版本'
+    $ignore.SetBounds(244, 158, 132, 30)
+    $update.Add_Click({
+        $form.Tag = 'Update'
+        $form.DialogResult = [Windows.Forms.DialogResult]::OK
+    })
+    $ignore.Add_Click({
+        $form.Tag = 'Ignore'
+        $form.DialogResult = [Windows.Forms.DialogResult]::OK
+    })
+    $form.Controls.AddRange(@($label, $update, $ignore))
+    $form.AcceptButton = $update
+    try {
+        if ($form.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) { return [string]$form.Tag }
+        return 'Ignore'
+    } finally {
+        $form.Dispose()
+    }
+}
+
 try {
     Write-Log 'Launcher started.'
     if ([string]::IsNullOrWhiteSpace($Profile)) {
@@ -405,43 +554,56 @@ try {
         $updateStatus = Get-UpdateStatus
     } catch {
         Write-Log "Update check failed: $($_.Exception.Message)"
-        Add-Type -AssemblyName System.Windows.Forms
-        $prompt = if (Test-Path -LiteralPath $appExe -PathType Leaf) {
-            "无法检查更新：$($_.Exception.Message)" + [Environment]::NewLine + '仍要继续启动吗？'
-        } else {
-            "无法检查更新：$($_.Exception.Message)" + [Environment]::NewLine + '未安装应用，无法启动。'
-        }
-        $buttons = if (Test-Path -LiteralPath $appExe -PathType Leaf) { 'YesNo' } else { 'OK' }
-        $answer = [Windows.Forms.MessageBox]::Show($prompt, $dialogTitle, $buttons, 'Warning')
-        if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
-            Write-Log 'Startup stopped because no installed app is available after the update check failed.'
-            return
-        }
-        if ($answer -ne [Windows.Forms.DialogResult]::Yes) {
-            Write-Log 'Startup cancelled after the update check failed.'
-            return
-        }
-        Write-Log 'User chose to continue without a successful update check.'
+        $updateStatus = $null
+        Write-Log 'Continuing to profile selection without a successful update check.'
     }
 
     if ($updateStatus) {
         if ($updateStatus.updateAvailable) {
             Write-Log "Update available: installed=$($updateStatus.currentVersion), latest=$($updateStatus.latestVersion)."
-            Add-Type -AssemblyName System.Windows.Forms
-            $prompt = if ($updateStatus.currentVersion) {
-                "检测到新版本。`n当前版本：$($updateStatus.currentVersion)`n最新版本：$($updateStatus.latestVersion)`n`n是否先下载并更新？"
-            } else {
-                "当前版本：未安装`n最新版本：$($updateStatus.latestVersion)`n`n是否现在下载并安装？"
+            $ignoredVersion = ''
+            if (Test-Path -LiteralPath $ignoredVersionPath -PathType Leaf) {
+                try { $ignoredVersion = [IO.File]::ReadAllText($ignoredVersionPath).Trim() } catch {
+                    Write-Log "Could not read ignored version marker: $($_.Exception.Message)"
+                }
             }
-            $answer = [Windows.Forms.MessageBox]::Show($prompt, $dialogTitle, 'YesNo', 'Question')
-            if ($answer -eq [Windows.Forms.DialogResult]::Yes) {
-                Write-Log 'User accepted the available app update.'
-                Update-App -ExpectedVersion $updateStatus.latestVersion
-            } elseif (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
-                Write-Log 'Startup cancelled because no app is installed and the update was declined.'
-                return
+            if ($ignoredVersion -ceq [string]$updateStatus.latestVersion -and
+                (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+                Write-Log "Latest version $($updateStatus.latestVersion) was previously ignored; skipping the update prompt."
             } else {
-                Write-Log 'User declined the available app update; continuing with the installed version.'
+                if ($ignoredVersion) {
+                    Write-Log "Latest version changed from ignored version $ignoredVersion to $($updateStatus.latestVersion); showing the update prompt again."
+                    try { [IO.File]::Delete($ignoredVersionPath) } catch {
+                        Write-Log "Could not clear ignored version marker: $($_.Exception.Message)"
+                    }
+                }
+                $storeAppDirectory = Get-MatchingStoreAppDirectory -ExpectedVersion $updateStatus.latestVersion
+                if ($storeAppDirectory) {
+                    Write-Log "A local Store app matching version $($updateStatus.latestVersion) was found; update can use a local copy."
+                    $prompt = if ($updateStatus.currentVersion) {
+                        "检测到新版本。`n当前版本：$($updateStatus.currentVersion)`n最新版本：$($updateStatus.latestVersion)`n`n本机已安装相同版本的 Store 版。本次更新会直接从本机复制应用文件到便携目录，无需联网下载，通常会很快。`n`n选择「现在更新」立即更新，或选择「忽略这个版本」继续启动。"
+                    } else {
+                        "当前版本：未安装`n最新版本：$($updateStatus.latestVersion)`n`n本机已安装相同版本的 Store 版。本次会从本机复制应用文件到便携目录，无需联网下载，通常会很快。`n`n选择「现在更新」立即安装，或选择「忽略这个版本」继续启动。"
+                    }
+                } else {
+                    $prompt = if ($updateStatus.currentVersion) {
+                        "检测到新版本。`n当前版本：$($updateStatus.currentVersion)`n最新版本：$($updateStatus.latestVersion)`n`n【需要联网下载】本次将从官方服务器下载更新安装包，预计大小约 750 MB。`n请确认网络连接和磁盘空间充足。`n`n选择「现在更新」开始下载，或选择「忽略这个版本」继续启动。"
+                    } else {
+                        "当前版本：未安装`n最新版本：$($updateStatus.latestVersion)`n`n【需要联网下载】本次将从官方服务器下载应用安装包，预计大小约 750 MB。`n请确认网络连接和磁盘空间充足。`n`n选择「现在更新」开始下载，或选择「忽略这个版本」。"
+                    }
+                }
+                $choice = Show-UpdateDialog $prompt
+                if ($choice -eq 'Update') {
+                    Write-Log 'User accepted the available app update.'
+                    Update-App -ExpectedVersion $updateStatus.latestVersion -StoreAppDirectory $storeAppDirectory
+                } else {
+                    [IO.File]::WriteAllText($ignoredVersionPath, [string]$updateStatus.latestVersion + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+                    Write-Log "User ignored app version $($updateStatus.latestVersion); this version will not prompt again."
+                    if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+                        Write-Log 'Startup stopped because no app is installed and the update was ignored.'
+                        return
+                    }
+                }
             }
         } else {
             Write-Log "The installed app version $($updateStatus.currentVersion) is up to date (latest: $($updateStatus.latestVersion))."
@@ -489,10 +651,14 @@ try {
             return
         }
         $profileName = 'profile-' + $newProfile.Suffix
-        Write-Log "Creating profile $profileName. The API key is written only to its auth.json file."
         $profileDirectory = Join-Path $PSScriptRoot $profileName
-        [IO.Directory]::CreateDirectory($profileDirectory) | Out-Null
         Set-ActiveProfile $profileName
+        if (-not (Enter-ProfileLaunch $profileName)) { return }
+        if (Test-Path -LiteralPath $profileDirectory) {
+            throw "Profile '$profileName' already exists. Select it from the profile chooser."
+        }
+        Write-Log "Creating profile $profileName. The API key is written only to its auth.json file."
+        [IO.Directory]::CreateDirectory($profileDirectory) | Out-Null
         [IO.Directory]::CreateDirectory($desktopData) | Out-Null
         Ensure-ProfileConfig
         Set-ProfileProviderName
@@ -505,6 +671,7 @@ try {
     } else {
         $profileName = [string]$choice.Name
         Set-ActiveProfile $profileName
+        if (-not (Enter-ProfileLaunch $profileName)) { return }
         [IO.Directory]::CreateDirectory($desktopData) | Out-Null
         Ensure-ProfileConfig
         Set-ProfileProviderName
@@ -532,6 +699,7 @@ try {
         }
     }
 
+    if (-not (Test-ActiveProfileAvailable $profileName)) { return }
     $info = New-IsolatedProcessInfo $appExe
     $info.Arguments = '--user-data-dir="' + $desktopData + '"'
     $info.EnvironmentVariables['CODEX_ELECTRON_USER_DATA_PATH'] = $desktopData
@@ -552,4 +720,9 @@ try {
     Add-Type -AssemblyName System.Windows.Forms
     $null = [Windows.Forms.MessageBox]::Show($_.Exception.Message, $dialogTitle, 'OK', 'Error')
     exit 1
+} finally {
+    if ($null -ne $profileLaunchMutex) {
+        if ($profileLaunchMutexOwned) { $profileLaunchMutex.ReleaseMutex() }
+        $profileLaunchMutex.Dispose()
+    }
 }
