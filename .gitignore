@@ -1,5 +1,6 @@
 /app*/
 /profile-*/
 /*.log
+/ignored-version.txt
 /Start-*.cmd
 /.update-*/
