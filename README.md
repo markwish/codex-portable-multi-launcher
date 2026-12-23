@@ -1,15 +1,25 @@
-# Codex Desktop Portable
+# Codex Profile Manager
 
 Codex Windows 便携版启动器：支持多开、使用多个 API key，每份配置和数据独立保存，启动时自动检查更新。
 
 ## Quick start
 
+### 下载便携包
+
+从 GitHub Releases 下载 `Codex-Profile-Manager-v*.exe`，放到希望保存数据的文件夹后双击运行。首次运行会在 EXE 旁边创建 `codex-portable-multi-launcher` 文件夹并解压启动器文件；之后直接运行管理器即可。这个发行 EXE 不包含任何本机 profile、API key 或 Codex 应用文件，避免把个人数据打进包里。
+
+如果本机已经安装了对应版本的 Store 版，启动时可以直接从本机复制应用；否则会按提示联网下载约 750 MB 的官方安装包。
+
 ### 本地启动
 
-将 `Start.cmd`、`Start.ps1`、`Update.ps1` 和 `Processes.ps1` 放在便携版根目录；需要选择关闭窗口时，再放入 `Stop.cmd` 和 `Stop.ps1`。
+双击根目录的 **`Manager.cmd`** 打开图形管理器。也可以继续使用 `Start.cmd` 和 `Stop.cmd` 命令行脚本。
+
+图形管理器可以新建 profile、编辑 API 地址和 key、模型参数，启动 profile，向窗口发送关闭请求，或在确认后强制停止该 profile 的全部便携进程。列表会自动刷新运行状态；启动仍经过 `Start.ps1`，因此会执行现有的版本检查和更新流程。
+
+如果使用命令行方式，将 `Start.cmd`、`Start.ps1`、`Update.ps1` 和 `Processes.ps1` 放在便携版根目录；需要命令行停止操作时，再放入 `Stop.cmd` 和 `Stop.ps1`。
 
 1. 双击 **`Start.cmd`**。
-2. 启动器先检查更新；若检查远端版本失败，只记录日志并继续启动。发现新版本时会展示**当前版本和最新版本**，并检查本机是否已有相同版本的 Store 版。若有，会提示本次直接从本机复制、无需联网下载；没有则提示需要联网下载约 750 MB。选择“现在更新”开始更新，或“忽略这个版本”继续启动并记住该版本；同一版本之后不再提示，新版本发布后会重新提示。没有更新则直接进入 profile 选择。
+2. 本地还没有 `app` 时，启动器会先检查本机 Store 版；如果找到，会显示“环境准备中”和复制进度，直接从本机复制应用，不请求远端版本，也不下载网络安装包。找不到 Store 版时才检查更新；若远端检查失败，只记录日志并继续启动。发现新版本时会展示**当前版本和最新版本**，并检查本机是否已有相同版本的 Store 版。若有，会提示本次直接从本机复制、无需联网下载；没有则提示需要联网下载约 750 MB。选择“现在更新”开始更新，或“忽略这个版本”继续启动并记住该版本；同一版本之后不再提示，新版本发布后会重新提示。没有更新则直接进入 profile 选择。
 3. 首次使用选择 **“新增 profile”**，填写名称后缀、API base URL 和 API key，再点击 **“创建并启动”**。
 4. 以后启动时选择已有 profile 即可。
 
@@ -58,6 +68,9 @@ flowchart LR
 ```text
 codex-portable-multi-launcher/
 ├── Start.cmd
+├── Manager.cmd                      # 打开现代化图形管理器
+├── Manager.ps1                      # profile 管理界面与操作逻辑
+├── manager.ico                      # 管理器窗口与发行启动器图标
 ├── Start-名称.cmd                   # 复制 Start.cmd；名称为 profile 后缀，检查更新后跳过选择直接启动
 │                                    # 例如 Start-default.cmd 对应 profile-default，启动时跳过 profile 选择，仍会先检查更新。
 ├── Start.ps1                        # profile 与启动逻辑
@@ -79,33 +92,53 @@ codex-portable-multi-launcher/
 └── .update-随机标识/                 # 更新期间临时存在
 ```
 
+### 发行 EXE
+
+维护者可以运行 `tools\Build-Release.ps1` 生成自解压便携启动器。它只打包启动脚本、管理器和文档，不包含 `app`、`profile-*`、日志或更新状态文件。
+
+```powershell
+.\tools\Build-Release.ps1 -Version 1.0.0
+```
+
+生成的 EXE 和 SHA-256 校验文件位于 `dist\`。将 EXE 上传到 GitHub Release，用户下载后即可随处运行；运行目录旁会自动生成独立的数据目录。
+
+仓库已配置 GitHub Actions。提交并推送版本 tag 后，会在 Windows runner 上自动构建并发布附件：
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
 启动时将 `CODEX_HOME` 指向所选 profile 的 `codex-home`，将桌面数据目录指向该 profile 的 `desktop-data`，并指定便携目录内的 `codex.exe`。
 
 通过进程启动参数中的 `--user-data-dir` 识别 profile；没有该参数的子进程沿父进程查找归属。启动器用 profile 路径对应的互斥锁防止同时启动，并在修改配置前、启动应用前检查已有进程。无需保存 PID 或锁文件，复制 profile 目录不会带入旧的占用记录。
 
 ### 更新流程
 
-检查更新时，请求官方 `windows-store-update.json` 中的 `releaseVersion`，与本地 `app/resources/app.asar` 内 `package.json` 的版本比较。此阶段不发送 MSIX 的 HEAD 请求，也不下载安装包。
+首次启动且本地还没有 `app` 时，启动器会先检查当前用户是否已经安装可用的 Microsoft Store 版。如果找到，会直接从本机复制应用文件，显示“环境准备中”和复制进度，整个过程跳过远端版本请求和 MSIX 下载。只有本机没有可用 Store 版时，才请求官方 `windows-store-update.json` 中的 `releaseVersion`，再与本地 `app/resources/app.asar` 内 `package.json` 的版本比较。
 
 ```mermaid
 flowchart TD
-    A[读取本地 asar 版本] --> B[请求官方 releaseVersion 并比较]
-    B --> C{有更新或尚未安装?}
-    C -->|否| P[选择 profile 或使用指定 profile]
-    C -->|是| D[检查本机 Store 是否有相同版本]
-    D --> E{展示版本号与更新方式}
-    E -->|忽略，已有 app| P
-    E -->|忽略，尚未安装| X[结束启动]
-    E -->|是，本机有相同 Store 版| F[关闭便携进程并从本机复制应用文件]
-    E -->|是，本机没有对应版本| G[关闭便携进程并下载 MSIX / 显示进度条]
-    F --> H[备份旧 app / 同卷替换新 app]
-    G --> I[检查包内版本并解包]
-    I --> H
-    H --> J[清理更新临时目录并保留一份备份]
-    J --> P[加载独立配置和数据 / 启动 Codex]
+    A{本地已有可用 app?} -->|否| B[检查本机 Store 版]
+    B -->|找到| F[显示环境准备中 / 复制应用文件]
+    B -->|没有| C[请求官方 releaseVersion 并比较]
+    A -->|是| C
+    C --> D{有更新?}
+    D -->|否| P[选择 profile 或使用指定 profile]
+    D -->|是| E[检查本机 Store 是否有相同版本]
+    E --> G{展示版本号与更新方式}
+    G -->|忽略，已有 app| P
+    G -->|忽略，尚未安装| X[结束启动]
+    G -->|是，本机有相同 Store 版| F
+    G -->|是，本机没有对应版本| H[关闭便携进程并下载 MSIX / 显示进度条]
+    F --> J[备份旧 app / 同卷替换新 app]
+    H --> I[检查包内版本并解包]
+    I --> J
+    J --> K[清理更新临时目录并保留一份备份]
+    K --> P[加载独立配置和数据 / 启动 Codex]
 ```
 
-当远端发现新版本时，启动器会先检查当前用户是否安装了 Microsoft Store 版。如果 Store 版的 `app.asar` 版本正好等于远端 `releaseVersion`，更新提示会明确说明将从本机复制应用文件，不再下载 MSIX；复制完成后仍会执行版本校验、备份旧版和替换 `app` 目录。Store 版不存在、版本不匹配或无法读取时，继续使用原来的下载更新流程。
+首次没有便携 `app` 时，只要本机有可用 Store 版，就直接复制最新的本地 Store 版本并启动，不再等待网络检查。复制窗口会显示“环境准备中”、进度百分比、已复制大小和文件数量。已有便携 `app` 或本机没有 Store 版时，才进入正常的远端版本检查；当远端发现新版本且 Store 版版本正好匹配时，更新提示仍会说明将从本机复制、无需联网下载。Store 版不存在、版本不匹配或无法读取时，使用下载 MSIX 的流程。
 
 更新检查请求失败时只在控制台和 `app.log` 记录原因，然后继续进入 profile 流程。选择“忽略这个版本”会将远端版本号写入根目录的 `ignored-version.txt`；再次检查到相同版本时直接继续启动，远端版本变化后会重新显示更新提示。
 

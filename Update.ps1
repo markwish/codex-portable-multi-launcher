@@ -197,6 +197,160 @@ function Get-MatchingStoreAppDirectory([string]$ExpectedVersion) {
     return $null
 }
 
+function Get-NewestInstalledStoreApp {
+    try {
+        $packages = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop)
+    } catch {
+        Write-Log "Could not inspect the installed Store package before startup. $($_.Exception.Message)"
+        return $null
+    }
+
+    $newest = $null
+    foreach ($package in $packages) {
+        if ($package.Name -ne 'OpenAI.Codex' -or -not $package.InstallLocation) { continue }
+        $storeAppDirectory = Join-Path $package.InstallLocation 'app'
+        $storeAsarPath = Join-Path $storeAppDirectory 'resources\app.asar'
+        if (-not (Test-Path -LiteralPath $storeAsarPath -PathType Leaf)) {
+            Write-Log "A registered Store package has no readable app version manifest: $storeAsarPath"
+            continue
+        }
+        try {
+            $storeVersion = Read-AppVersionFromAsar -Path $storeAsarPath
+        } catch {
+            Write-Log "Could not read an installed Store package version: $($_.Exception.Message)"
+            continue
+        }
+        $requiredFilesExist = (Test-Path -LiteralPath (Join-Path $storeAppDirectory 'ChatGPT.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $storeAppDirectory 'resources\codex.exe') -PathType Leaf)
+        Write-Log "Installed Store app candidate: version=$storeVersion, complete=$requiredFilesExist, path=$storeAppDirectory"
+        if (-not $requiredFilesExist) { continue }
+        if ($null -eq $newest -or (Compare-AppVersion $storeVersion $newest.Version) -gt 0) {
+            $newest = [pscustomobject]@{ Version = $storeVersion; Directory = $storeAppDirectory }
+        }
+    }
+    return $newest
+}
+
+function Copy-StoreAppWithProgress([string]$Source, [string]$Destination, [string]$ProgressTitle) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    $sourcePath = [IO.Path]::GetFullPath($Source).TrimEnd('\')
+    $destinationPath = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
+    $destinationParent = [IO.Path]::GetDirectoryName($destinationPath)
+    $driveRoot = [IO.Path]::GetPathRoot($destinationPath)
+    $shortStageRoot = Join-Path $driveRoot ('.cpm-stage-' + [Guid]::NewGuid().ToString('N'))
+    $copyPath = Join-Path $shortStageRoot 'app'
+    $files = @(Get-ChildItem -LiteralPath $sourcePath -File -Recurse -Force -ErrorAction Stop)
+    $directories = @(Get-ChildItem -LiteralPath $sourcePath -Directory -Recurse -Force -ErrorAction Stop)
+    $totalBytes = [int64]0
+    foreach ($file in $files) { $totalBytes += [int64]$file.Length }
+
+    $form = New-Object Windows.Forms.Form
+    $form.Text = $ProgressTitle
+    $form.StartPosition = 'CenterScreen'
+    $form.ClientSize = [Drawing.Size]::new(520, 142)
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.ControlBox = $false
+    $form.ShowInTaskbar = $true
+    $form.TopMost = $true
+    $status = New-Object Windows.Forms.Label
+    $status.Text = '环境准备中：正在从本机 Store 版复制应用文件…'
+    $status.SetBounds(18, 16, 484, 24)
+    $bar = New-Object Windows.Forms.ProgressBar
+    $bar.Minimum = 0
+    $bar.Maximum = 100
+    $bar.Style = 'Continuous'
+    $bar.SetBounds(18, 48, 484, 22)
+    $detail = New-Object Windows.Forms.Label
+    $detail.Text = '正在准备复制…'
+    $detail.SetBounds(18, 82, 484, 24)
+    $form.Controls.AddRange(@($status, $bar, $detail))
+    $form.Show()
+    $form.Refresh()
+    [Windows.Forms.Application]::DoEvents()
+
+    $copiedBytes = [int64]0
+    $copiedFiles = 0
+    $lastLoggedPercent = -1
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        Write-Log "Using a short same-volume staging path to avoid Windows path-length limits: $copyPath"
+        [IO.Directory]::CreateDirectory($copyPath) | Out-Null
+        foreach ($directory in $directories) {
+            $relativeDirectory = $directory.FullName.Substring($sourcePath.Length).TrimStart('\')
+            [IO.Directory]::CreateDirectory((Join-Path $copyPath $relativeDirectory)) | Out-Null
+        }
+
+        $buffer = New-Object byte[] (1024 * 1024)
+        foreach ($file in $files) {
+            $relativePath = $file.FullName.Substring($sourcePath.Length).TrimStart('\')
+            $targetPath = Join-Path $copyPath $relativePath
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($targetPath)) | Out-Null
+            $inputStream = $null
+            $outputStream = $null
+            try {
+                $inputShare = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+                $inputStream = [IO.FileStream]::new($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, $inputShare)
+                $outputStream = [IO.FileStream]::new($targetPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $outputStream.Write($buffer, 0, $read)
+                    $copiedBytes += $read
+                    if ($totalBytes -gt 0) {
+                        $percent = [int][Math]::Min(99, [Math]::Floor(($copiedBytes * 100.0) / $totalBytes))
+                    } else {
+                        $percent = [int][Math]::Min(99, [Math]::Floor((($copiedFiles + 1) * 100.0) / [Math]::Max(1, $files.Count)))
+                    }
+                    $bar.Value = $percent
+                    $detail.Text = if ($totalBytes -gt 0) {
+                        "{0}%  ·  已复制 {1:N0} / {2:N0} MB" -f $percent, ($copiedBytes / 1MB), ($totalBytes / 1MB)
+                    } else {
+                        "{0}%  ·  已处理 {1} / {2} 个文件" -f $percent, ($copiedFiles + 1), $files.Count
+                    }
+                    if ($percent -ge ($lastLoggedPercent + 10)) {
+                        $lastLoggedPercent = [int]([Math]::Floor($percent / 10) * 10)
+                        Write-Log "Local Store app preparation progress: $percent%."
+                    }
+                    [Windows.Forms.Application]::DoEvents()
+                }
+                $outputStream.Flush()
+            } finally {
+                if ($outputStream) { $outputStream.Dispose() }
+                if ($inputStream) { $inputStream.Dispose() }
+            }
+            [IO.File]::SetLastWriteTimeUtc($targetPath, $file.LastWriteTimeUtc)
+            $copiedFiles++
+        }
+
+        $timer.Stop()
+        $bar.Value = 100
+        $status.Text = '环境准备完成，正在启动…'
+        $detail.Text = "已复制 $copiedFiles 个文件，用时 $($timer.Elapsed.ToString('mm\:ss'))"
+        [Windows.Forms.Application]::DoEvents()
+        Write-Log "Local Store app copy completed: $copiedFiles files, $($copiedBytes / 1MB) MB, elapsed $($timer.Elapsed)."
+        if (Test-Path -LiteralPath $destinationPath) { throw "The Store app copy destination already exists: $destinationPath" }
+        [IO.Directory]::CreateDirectory($destinationParent) | Out-Null
+        Write-Log "Moving the completed app directory from the short staging path into the update workspace: $destinationPath"
+        [IO.Directory]::Move($copyPath, $destinationPath)
+        Start-Sleep -Milliseconds 450
+    } catch {
+        $timer.Stop()
+        Write-Log "Local Store app copy failed after $copiedFiles files and $($copiedBytes / 1MB) MB: $($_.Exception.Message)"
+        throw
+    } finally {
+        $form.Close()
+        $form.Dispose()
+        if (Test-Path -LiteralPath $shortStageRoot) {
+            try {
+                Remove-Item -LiteralPath $shortStageRoot -Recurse -Force -ErrorAction Stop
+                Write-Log "Removed short Store app staging directory: $shortStageRoot"
+            } catch {
+                Write-Log "Could not remove short Store app staging directory ${shortStageRoot}: $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
 function Get-RunningAppProcesses {
     if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) { return @() }
     $expectedPath = [IO.Path]::GetFullPath($appExe)
@@ -423,15 +577,16 @@ function Update-App([string]$ExpectedVersion, [string]$StoreAppDirectory) {
                     throw "The local Store app is missing a required file: $required"
                 }
             }
-            Write-Log "Copying the matching Store app locally from $StoreAppDirectory to $stagedApp. No package download is needed."
+            Write-Log "Copying the Store app locally from $StoreAppDirectory to $stagedApp. No package download is needed."
             $copyTimer = [Diagnostics.Stopwatch]::StartNew()
-            Copy-Item -LiteralPath $StoreAppDirectory -Destination $stagedApp -Recurse -Force -ErrorAction Stop
+            $copyTitle = if ($currentVersion) { 'Codex Profile Manager · 更新' } else { 'Codex Profile Manager · 环境准备中' }
+            Copy-StoreAppWithProgress -Source $StoreAppDirectory -Destination $stagedApp -ProgressTitle $copyTitle
             $copyTimer.Stop()
             Write-Log "Local Store app copy completed in $($copyTimer.Elapsed)."
         } else {
             $msixPath = Join-Path $updateDirectory 'ChatGPT-x64.msix'
             Download-UpdatePackage -Uri 'https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix' `
-                -Destination $msixPath -ProgressTitle 'Codex Portable 更新'
+                -Destination $msixPath -ProgressTitle 'Codex Profile Manager · 更新'
 
             $tarPath = Join-Path $env:SystemRoot 'System32\tar.exe'
             if (-not (Test-Path -LiteralPath $tarPath -PathType Leaf)) { throw 'Windows tar.exe was not found.' }

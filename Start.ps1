@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$Profile,
-    [string]$LauncherName
+    [string]$LauncherName,
+    [switch]$ManagerLaunch
 )
 
 if ([string]::IsNullOrWhiteSpace($Profile) -and $LauncherName -match '^Start-(?<profile>.+)$') {
@@ -24,13 +25,36 @@ $authFile = $null
 $desktopData = $null
 $profileDisplayName = $null
 $providerName = 'portable_gateway'
-$dialogTitle = 'Codex Portable'
+$dialogTitle = 'Codex Profile Manager'
 $providerPattern = '(?m)^[ \t]*\[model_providers\.portable_gateway\][ \t]*(?:#[^\r\n]*)?\r?\n(?<body>(?:(?!^[ \t]*\[)[\s\S])*)'
 $urlPattern = '(?m)^(?<indent>[ \t]*)base_url[ \t]*=[ \t]*(?:"(?<basic>(?:\\.|[^"\\\r\n])*)"|''(?<literal>[^''\r\n]*)'')(?<suffix>[ \t]*(?:#[^\r\n]*)?)(?=\r?$)'
 $logPath = Join-Path $PSScriptRoot 'app.log'
 $ignoredVersionPath = Join-Path $PSScriptRoot 'ignored-version.txt'
 $profileLaunchMutex = $null
 $profileLaunchMutexOwned = $false
+
+if ($ManagerLaunch -and -not ('CodexPortable.ConsoleWindow' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace CodexPortable {
+    public static class ConsoleWindow {
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetConsoleWindow();
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ShowWindow(IntPtr handle, int command);
+    }
+}
+'@
+}
+
+if ($ManagerLaunch) {
+    try {
+        $consoleHandle = [CodexPortable.ConsoleWindow]::GetConsoleWindow()
+        if ($consoleHandle -ne [IntPtr]::Zero) { [void][CodexPortable.ConsoleWindow]::ShowWindow($consoleHandle, 0) }
+    } catch { }
+}
 
 function Write-Log([string]$Message) {
     $line = "[$([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss'))] $Message"
@@ -545,68 +569,89 @@ function Show-UpdateDialog([string]$Message) {
 try {
     Write-Log 'Launcher started.'
     if ([string]::IsNullOrWhiteSpace($Profile)) {
-        Write-Log 'No profile argument supplied; profile selection will be shown after the update check.'
+        Write-Log 'No profile argument supplied; profile selection will be shown after app preparation and update handling.'
     } else {
         Write-Log "A profile was requested through the command line: $Profile"
     }
-    Write-Log 'Checking the installed and latest app versions.'
-    try {
-        $updateStatus = Get-UpdateStatus
-    } catch {
-        Write-Log "Update check failed: $($_.Exception.Message)"
-        $updateStatus = $null
-        Write-Log 'Continuing to profile selection without a successful update check.'
+    $localStorePrepared = $false
+    if (-not (Test-Path -LiteralPath $appDirectory -PathType Container)) {
+        Write-Log 'No portable app is installed yet; checking for a local Store app before any network version request.'
+        $initialStoreApp = Get-NewestInstalledStoreApp
+        if ($initialStoreApp) {
+            Write-Log "Preparing the portable app from local Store version $($initialStoreApp.Version). The remote version check is skipped for this startup."
+            Update-App -ExpectedVersion $initialStoreApp.Version -StoreAppDirectory $initialStoreApp.Directory
+            foreach ($requiredFile in $appExe, $coreExe, $asarPath) {
+                if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
+                    throw "The local Store app was copied, but a required file is missing: $requiredFile"
+                }
+            }
+            $localStorePrepared = $true
+            Write-Log 'Local Store app preparation succeeded; continuing directly to profile startup without checking the remote version manifest.'
+        } else {
+            Write-Log 'No usable local Store app was found; the normal online version check will be used.'
+        }
     }
 
-    if ($updateStatus) {
-        if ($updateStatus.updateAvailable) {
-            Write-Log "Update available: installed=$($updateStatus.currentVersion), latest=$($updateStatus.latestVersion)."
-            $ignoredVersion = ''
-            if (Test-Path -LiteralPath $ignoredVersionPath -PathType Leaf) {
-                try { $ignoredVersion = [IO.File]::ReadAllText($ignoredVersionPath).Trim() } catch {
-                    Write-Log "Could not read ignored version marker: $($_.Exception.Message)"
+    if (-not $localStorePrepared) {
+        Write-Log 'Checking the installed and latest app versions.'
+        try {
+            $updateStatus = Get-UpdateStatus
+        } catch {
+            Write-Log "Update check failed: $($_.Exception.Message)"
+            $updateStatus = $null
+            Write-Log 'Continuing to profile selection without a successful update check.'
+        }
+
+        if ($updateStatus) {
+            if ($updateStatus.updateAvailable) {
+                Write-Log "Update available: installed=$($updateStatus.currentVersion), latest=$($updateStatus.latestVersion)."
+                $ignoredVersion = ''
+                if (Test-Path -LiteralPath $ignoredVersionPath -PathType Leaf) {
+                    try { $ignoredVersion = [IO.File]::ReadAllText($ignoredVersionPath).Trim() } catch {
+                        Write-Log "Could not read ignored version marker: $($_.Exception.Message)"
+                    }
                 }
-            }
-            if ($ignoredVersion -ceq [string]$updateStatus.latestVersion -and
-                (Test-Path -LiteralPath $appExe -PathType Leaf)) {
-                Write-Log "Latest version $($updateStatus.latestVersion) was previously ignored; skipping the update prompt."
+                if ($ignoredVersion -ceq [string]$updateStatus.latestVersion -and
+                    (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+                    Write-Log "Latest version $($updateStatus.latestVersion) was previously ignored; skipping the update prompt."
+                } else {
+                    if ($ignoredVersion) {
+                        Write-Log "Latest version changed from ignored version $ignoredVersion to $($updateStatus.latestVersion); showing the update prompt again."
+                        try { [IO.File]::Delete($ignoredVersionPath) } catch {
+                            Write-Log "Could not clear ignored version marker: $($_.Exception.Message)"
+                        }
+                    }
+                    $storeAppDirectory = Get-MatchingStoreAppDirectory -ExpectedVersion $updateStatus.latestVersion
+                    if ($storeAppDirectory) {
+                        Write-Log "A local Store app matching version $($updateStatus.latestVersion) was found; update can use a local copy."
+                        $prompt = if ($updateStatus.currentVersion) {
+                            "检测到新版本。`n当前版本：$($updateStatus.currentVersion)`n最新版本：$($updateStatus.latestVersion)`n`n本机已安装相同版本的 Store 版。本次更新会直接从本机复制应用文件到便携目录，无需联网下载，通常会很快。`n`n选择「现在更新」立即更新，或选择「忽略这个版本」继续启动。"
+                        } else {
+                            "当前版本：未安装`n最新版本：$($updateStatus.latestVersion)`n`n本机已安装相同版本的 Store 版。本次会从本机复制应用文件到便携目录，无需联网下载，通常会很快。`n`n选择「现在更新」立即安装，或选择「忽略这个版本」。"
+                        }
+                    } else {
+                        $prompt = if ($updateStatus.currentVersion) {
+                            "检测到新版本。`n当前版本：$($updateStatus.currentVersion)`n最新版本：$($updateStatus.latestVersion)`n`n【需要联网下载】本次将从官方服务器下载更新安装包，预计大小约 750 MB。`n请确认网络连接和磁盘空间充足。`n`n选择「现在更新」开始下载，或选择「忽略这个版本」继续启动。"
+                        } else {
+                            "当前版本：未安装`n最新版本：$($updateStatus.latestVersion)`n`n【需要联网下载】本次将从官方服务器下载应用安装包，预计大小约 750 MB。`n请确认网络连接和磁盘空间充足。`n`n选择「现在更新」开始下载，或选择「忽略这个版本」。"
+                        }
+                    }
+                    $choice = Show-UpdateDialog $prompt
+                    if ($choice -eq 'Update') {
+                        Write-Log 'User accepted the available app update.'
+                        Update-App -ExpectedVersion $updateStatus.latestVersion -StoreAppDirectory $storeAppDirectory
+                    } else {
+                        [IO.File]::WriteAllText($ignoredVersionPath, [string]$updateStatus.latestVersion + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+                        Write-Log "User ignored app version $($updateStatus.latestVersion); this version will not prompt again."
+                        if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+                            Write-Log 'Startup stopped because no app is installed and the update was ignored.'
+                            return
+                        }
+                    }
+                }
             } else {
-                if ($ignoredVersion) {
-                    Write-Log "Latest version changed from ignored version $ignoredVersion to $($updateStatus.latestVersion); showing the update prompt again."
-                    try { [IO.File]::Delete($ignoredVersionPath) } catch {
-                        Write-Log "Could not clear ignored version marker: $($_.Exception.Message)"
-                    }
-                }
-                $storeAppDirectory = Get-MatchingStoreAppDirectory -ExpectedVersion $updateStatus.latestVersion
-                if ($storeAppDirectory) {
-                    Write-Log "A local Store app matching version $($updateStatus.latestVersion) was found; update can use a local copy."
-                    $prompt = if ($updateStatus.currentVersion) {
-                        "检测到新版本。`n当前版本：$($updateStatus.currentVersion)`n最新版本：$($updateStatus.latestVersion)`n`n本机已安装相同版本的 Store 版。本次更新会直接从本机复制应用文件到便携目录，无需联网下载，通常会很快。`n`n选择「现在更新」立即更新，或选择「忽略这个版本」继续启动。"
-                    } else {
-                        "当前版本：未安装`n最新版本：$($updateStatus.latestVersion)`n`n本机已安装相同版本的 Store 版。本次会从本机复制应用文件到便携目录，无需联网下载，通常会很快。`n`n选择「现在更新」立即安装，或选择「忽略这个版本」继续启动。"
-                    }
-                } else {
-                    $prompt = if ($updateStatus.currentVersion) {
-                        "检测到新版本。`n当前版本：$($updateStatus.currentVersion)`n最新版本：$($updateStatus.latestVersion)`n`n【需要联网下载】本次将从官方服务器下载更新安装包，预计大小约 750 MB。`n请确认网络连接和磁盘空间充足。`n`n选择「现在更新」开始下载，或选择「忽略这个版本」继续启动。"
-                    } else {
-                        "当前版本：未安装`n最新版本：$($updateStatus.latestVersion)`n`n【需要联网下载】本次将从官方服务器下载应用安装包，预计大小约 750 MB。`n请确认网络连接和磁盘空间充足。`n`n选择「现在更新」开始下载，或选择「忽略这个版本」。"
-                    }
-                }
-                $choice = Show-UpdateDialog $prompt
-                if ($choice -eq 'Update') {
-                    Write-Log 'User accepted the available app update.'
-                    Update-App -ExpectedVersion $updateStatus.latestVersion -StoreAppDirectory $storeAppDirectory
-                } else {
-                    [IO.File]::WriteAllText($ignoredVersionPath, [string]$updateStatus.latestVersion + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
-                    Write-Log "User ignored app version $($updateStatus.latestVersion); this version will not prompt again."
-                    if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
-                        Write-Log 'Startup stopped because no app is installed and the update was ignored.'
-                        return
-                    }
-                }
+                Write-Log "The installed app version $($updateStatus.currentVersion) is up to date (latest: $($updateStatus.latestVersion))."
             }
-        } else {
-            Write-Log "The installed app version $($updateStatus.currentVersion) is up to date (latest: $($updateStatus.latestVersion))."
         }
     }
 
